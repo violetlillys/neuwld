@@ -1,0 +1,422 @@
+/* wld: wayland.c
+ *
+ * Copyright (c) 2013, 2014 Michael Forney
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+
+#include "wayland.h"
+#include "wayland-private.h"
+#include "wld-private.h"
+
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wayland-client.h>
+
+struct wayland_buffer_socket;
+
+struct wayland_buffer {
+	struct wld_exporter exporter;
+	struct wld_destructor destructor;
+	struct wl_buffer *wl;
+	struct buffer *buffer;
+	struct wayland_context *context;
+	struct wl_list context_link;
+
+	/*
+	 * The socket this buffer was last attached through, which is where its
+	 * release goes. Cleared when that socket is destroyed, so a release
+	 * arriving for a buffer that outlived its surface is dropped rather than
+	 * delivered to freed memory.
+	 */
+	struct wayland_buffer_socket *socket;
+	struct wl_list link;
+};
+
+struct wayland_buffer_socket {
+	struct buffer_socket base;
+	struct wld_surface *surface;
+	/* struct wayland_buffer.link of every buffer attached through us. */
+	struct wl_list buffers;
+	struct wl_surface *wl;
+	struct wl_display *display;
+	struct wl_event_queue *queue;
+};
+
+static bool buffer_socket_attach(struct buffer_socket *socket,
+                                 struct buffer *buffer);
+static void buffer_socket_process(struct buffer_socket *socket);
+static void buffer_socket_destroy(struct buffer_socket *socket);
+
+static const struct buffer_socket_impl buffer_socket_impl = {
+	.attach = &buffer_socket_attach,
+	.process = &buffer_socket_process,
+	.destroy = &buffer_socket_destroy
+};
+
+IMPL(wayland_buffer_socket, buffer_socket)
+
+static void buffer_release(void *data, struct wl_buffer *buffer);
+
+static const struct wl_buffer_listener buffer_listener = {
+	.release = &buffer_release,
+};
+
+static const struct wayland_impl *impls[] = {
+#if WITH_WAYLAND_DRM
+	[WLD_DRM] = &drm_wayland_impl,
+#endif
+
+#if WITH_WAYLAND_SHM
+	[WLD_SHM] = &shm_wayland_impl,
+#endif
+};
+
+static struct wayland_context *
+as_wayland_context(struct wld_context *base)
+{
+	if (!base)
+		return NULL;
+
+	for (size_t i = 0; i < ARRAY_LENGTH(impls); ++i) {
+		if (impls[i] && base->impl == impls[i]->context_impl)
+			return (struct wayland_context *)base;
+	}
+
+	return NULL;
+}
+
+enum wld_wayland_interface_id
+interface_id(const char *string)
+{
+	if (strcmp(string, "drm") == 0)
+		return WLD_DRM;
+	if (strcmp(string, "shm") == 0)
+		return WLD_SHM;
+
+	fprintf(stderr, "Unknown Wayland interface specified: '%s'\n", string);
+
+	return WLD_NONE;
+}
+
+EXPORT
+struct wld_context *
+wld_wayland_create_context(struct wl_display *display, enum wld_wayland_interface_id id, ...)
+{
+	struct wayland_context *context = NULL;
+	struct wl_event_queue *queue;
+	va_list requested_impls;
+	bool impls_tried[ARRAY_LENGTH(impls)] = { 0 };
+	const char *interface_string;
+
+	if (!(queue = wl_display_create_queue(display)))
+		return NULL;
+
+	if ((interface_string = getenv("WLD_WAYLAND_INTERFACE"))) {
+		id = interface_id(interface_string);
+
+		if (id >= 0 && (size_t)id < ARRAY_LENGTH(impls) && impls[id] &&
+		    (context = impls[id]->create_context(display, queue)))
+			goto done;
+
+		fprintf(stderr, "Could not create context for Wayland interface '%s'\n",
+		        interface_string);
+
+		/* L5: nothing owns the queue until a context takes it. */
+		wl_event_queue_destroy(queue);
+		return NULL;
+	}
+
+	va_start(requested_impls, id);
+
+	while (id >= 0) {
+		if ((size_t)id < ARRAY_LENGTH(impls) && impls[id] && !impls_tried[id]) {
+			if ((context = impls[id]->create_context(display, queue))) {
+				va_end(requested_impls);
+				goto done;
+			}
+
+			impls_tried[id] = true;
+		}
+		id = va_arg(requested_impls, enum wld_wayland_interface_id);
+	}
+
+	va_end(requested_impls);
+
+	/* If the user specified WLD_ANY, try any remaining implementations. */
+	if (!context && id == WLD_ANY) {
+		for (size_t i = 0; i < ARRAY_LENGTH(impls); ++i) {
+			if (impls_tried[i] || !impls[i])
+				continue;
+
+			if ((context = impls[i]->create_context(display, queue))) {
+				id = (enum wld_wayland_interface_id)i;
+				break;
+			}
+		}
+	}
+
+	if (!context) {
+		DEBUG("Could not initialize any of the specified implementations\n");
+		wl_event_queue_destroy(queue);
+		return NULL;
+	}
+
+done:
+	context->impl = impls[id];
+	context->display = display;
+	context->queue = queue;
+
+	return &context->base;
+}
+
+EXPORT
+struct wld_surface *
+wld_wayland_create_surface(struct wld_context *context,
+                           uint32_t width, uint32_t height,
+                           uint32_t format, uint32_t flags,
+                           struct wl_surface *wl)
+{
+	struct wayland_context *wl_context = as_wayland_context(context);
+	struct wayland_buffer_socket *socket;
+
+	if (!wl_context)
+		goto error0;
+
+	if (!(socket = malloc(sizeof *socket)))
+		goto error0;
+
+	socket->base.impl = &buffer_socket_impl;
+	wl_list_init(&socket->buffers);
+	socket->wl = wl;
+	socket->queue = wl_context->queue;
+	socket->display = wl_context->display;
+	socket->surface = buffered_surface_create(context, width, height, format,
+	                                          flags, &socket->base);
+
+	if (!socket->surface)
+		goto error1;
+
+	return socket->surface;
+
+error1:
+	free(socket);
+error0:
+	return NULL;
+}
+
+EXPORT
+int
+wld_wayland_process(struct wld_context *base)
+{
+	struct wayland_context *context = as_wayland_context(base);
+
+	if (!context || !context->display || !context->queue)
+		return -1;
+
+	return wl_display_dispatch_queue_pending(context->display, context->queue);
+}
+
+EXPORT
+bool
+wld_wayland_has_format(struct wld_context *base, uint32_t format)
+{
+	struct wayland_context *context = as_wayland_context(base);
+
+	if (!context || !context->impl || !context->impl->has_format)
+		return false;
+
+	return context->impl->has_format(base, format);
+}
+
+static bool
+buffer_export(struct wld_exporter *exporter,
+              struct wld_buffer *buffer,
+              uint32_t type, union wld_object *object)
+{
+	struct wayland_buffer *wayland_buffer = CONTAINER_OF(exporter, struct wayland_buffer, exporter);
+
+	(void)buffer;
+	switch (type) {
+	case WLD_WAYLAND_OBJECT_BUFFER:
+		if (!wayland_buffer->wl)
+			return false;
+		object->ptr = wayland_buffer->wl;
+		return true;
+	default:
+		return false;
+	}
+}
+
+static void
+buffer_destroy(struct wld_destructor *destructor)
+{
+	struct wayland_buffer *wayland_buffer = CONTAINER_OF(destructor, struct wayland_buffer, destructor);
+
+	if (wayland_buffer->context) {
+		wl_list_remove(&wayland_buffer->context_link);
+		wayland_buffer->context = NULL;
+	}
+	if (wayland_buffer->socket) {
+		wl_list_remove(&wayland_buffer->link);
+		wayland_buffer->socket = NULL;
+	}
+	if (wayland_buffer->wl) {
+		wl_buffer_destroy(wayland_buffer->wl);
+		wayland_buffer->wl = NULL;
+	}
+	free(wayland_buffer);
+}
+
+size_t
+wayland_context_cleanup_buffers(struct wayland_context *context)
+{
+	struct wayland_buffer *wayland_buffer, *next;
+	size_t count = 0;
+
+	wl_list_for_each_safe(wayland_buffer, next, &context->buffers, context_link) {
+		if (wayland_buffer->socket) {
+			wl_list_remove(&wayland_buffer->link);
+			wayland_buffer->socket = NULL;
+		}
+		wl_list_remove(&wayland_buffer->context_link);
+		wayland_buffer->context = NULL;
+		if (wayland_buffer->wl) {
+			wl_buffer_destroy(wayland_buffer->wl);
+			wayland_buffer->wl = NULL;
+		}
+		++count;
+	}
+
+	return count;
+}
+
+bool
+wayland_buffer_add_exporter(struct wayland_context *context,
+                            struct buffer *buffer, struct wl_buffer *wl)
+{
+	struct wayland_buffer *wayland_buffer;
+
+	if (!(wayland_buffer = malloc(sizeof *wayland_buffer)))
+		return false;
+
+	wayland_buffer->wl = wl;
+	wayland_buffer->buffer = buffer;
+	wayland_buffer->context = context;
+	wayland_buffer->socket = NULL;
+	/*
+	 * One listener per wl_buffer, registered here where the wl_buffer is
+	 * created, so the release handler finds its buffer through its own data
+	 * rather than through whichever socket happened to attach it first.
+	 */
+	if (wl_buffer_add_listener(wl, &buffer_listener, wayland_buffer) != 0) {
+		free(wayland_buffer);
+		return false;
+	}
+	wl_list_insert(&context->buffers, &wayland_buffer->context_link);
+	wayland_buffer->exporter.export = &buffer_export;
+	wld_buffer_add_exporter(&buffer->base, &wayland_buffer->exporter);
+	wayland_buffer->destructor.destroy = &buffer_destroy;
+	wld_buffer_add_destructor(&buffer->base, &wayland_buffer->destructor);
+
+	return true;
+}
+
+bool
+buffer_socket_attach(struct buffer_socket *base, struct buffer *buffer)
+{
+	struct wayland_buffer_socket *socket = wayland_buffer_socket(base);
+	struct wayland_buffer *wayland_buffer;
+	struct wl_buffer *wl;
+	union wld_object object;
+
+	if (!wld_export(&buffer->base, WLD_WAYLAND_OBJECT_BUFFER, &object))
+		return false;
+
+	wl = object.ptr;
+
+	/* Every wl_buffer we export was given our listener when it was made. */
+	if (wl_proxy_get_listener((struct wl_proxy *)wl) != (void *)&buffer_listener)
+		return false;
+
+	wayland_buffer = wl_proxy_get_user_data((struct wl_proxy *)wl);
+	if (wayland_buffer->socket != socket) {
+		if (wayland_buffer->socket)
+			wl_list_remove(&wayland_buffer->link);
+		wl_list_insert(&socket->buffers, &wayland_buffer->link);
+		wayland_buffer->socket = socket;
+	}
+
+	wl_surface_attach(socket->wl, wl, 0, 0);
+
+	if (pixman_region32_not_empty(&buffer->base.damage)) {
+		pixman_box32_t *box;
+		int num_boxes;
+
+		box = pixman_region32_rectangles(&buffer->base.damage, &num_boxes);
+
+		while (num_boxes--) {
+			wl_surface_damage(socket->wl, box->x1, box->y1,
+			                  box->x2 - box->x1, box->y2 - box->y1);
+			++box;
+		}
+	}
+
+	wl_surface_commit(socket->wl);
+
+	return true;
+}
+
+void
+buffer_socket_process(struct buffer_socket *base)
+{
+	(void)base;
+
+	/* Do not dispatch Wayland events from inside the rendering/surface path
+	 * to avoid reentrant listener callbacks and display-lock deadlocks.
+	 * Callers should pump pending wl_buffer.release events via
+	 * wld_wayland_process(). */
+}
+
+void
+buffer_socket_destroy(struct buffer_socket *base)
+{
+	struct wayland_buffer_socket *socket = wayland_buffer_socket(base);
+	struct wayland_buffer *wayland_buffer, *next;
+
+	/* Buffers can outlive the surface; their releases now have nowhere to go. */
+	wl_list_for_each_safe(wayland_buffer, next, &socket->buffers, link) {
+		wl_list_remove(&wayland_buffer->link);
+		wayland_buffer->socket = NULL;
+	}
+
+	free(socket);
+}
+
+void
+buffer_release(void *data, struct wl_buffer *wl)
+{
+	struct wayland_buffer *wayland_buffer = data;
+
+	(void)wl;
+	if (wayland_buffer->socket)
+		wld_surface_release(wayland_buffer->socket->surface,
+		                    &wayland_buffer->buffer->base);
+}

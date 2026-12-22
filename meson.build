@@ -1,0 +1,211 @@
+project('wld', 'c',
+  version: '0.0',
+  meson_version: '>=1.8.0',
+  license: 'MIT',
+  default_options: [
+    # C11: libdrm uses anonymous union extension
+    # C23: nouveau.c uses empty initializer extension
+    'c_std=c23',
+    'warning_level=3',
+    'default_library=static',
+    'b_ndebug=if-release',
+  ],
+)
+
+cc = meson.get_compiler('c')
+pkg = import('pkgconfig')
+inc = include_directories('protocol')
+
+c_args = cc.get_supported_arguments([
+  '-fvisibility=hidden',
+  '-Wvla',
+  '-Wshadow',
+  '-Werror=implicit-function-declaration',
+  '-Werror=implicit-int',
+  '-Werror=pointer-sign',
+  '-Werror=pointer-arith',
+
+  '-Wno-sign-compare', # mixed signed/unsigned comparisons across legacy backends
+  '-Wno-gnu-empty-struct', # empty impls[] when no Wayland backend is built
+  '-Wno-gnu-statement-expression-from-macro-expansion', # CONTAINER_OF macro
+  '-Wno-gnu-zero-variadic-macro-arguments', # DEBUG() macro in wld-private.h
+  '-Wno-unused-parameter', # vtable callbacks across backends
+  '-Wno-zero-length-array', # clang: libdrm/i915_drm.h zero-length array
+]) + [
+  '-I' + meson.current_build_dir(),
+  '-D_POSIX_C_SOURCE=200809L',
+  get_option('buildtype') == 'debug' ? '-DENABLE_DEBUG=1' : [],
+]
+if host_machine.system() == 'netbsd'
+  c_args += '-D_NETBSD_SOURCE'
+endif
+
+requires = [
+  dependency('fontconfig'),
+  dependency('pixman-1'),
+]
+requires_private = [
+  dependency('freetype2'),
+]
+
+libwld_src = files(
+  'buffer.c',
+  'buffered_surface.c',
+  'color.c',
+  'context.c',
+  'font.c',
+  'renderer.c',
+  'surface.c',
+  'pixman.c',
+)
+
+wayland = dependency('wayland-client', required: get_option('wayland'))
+if wayland.found()
+  libwld_src += ['wayland.c', 'wayland-shm.c']
+  c_args += '-DWITH_WAYLAND_SHM=1'
+  requires_private += wayland
+endif
+
+intel_found = false
+drm = dependency('libdrm', required: get_option('drm'))
+if drm.found()
+  libwld_src += ['drm.c', 'dumb.c']  
+  requires_private += drm
+
+  drivers = get_option('drivers')
+  foreach driver, src : {
+    'nouveau': ['nouveau.c'],
+    'intel': ['intel.c', 'intel/batch.c'],
+  }
+    if not drivers.contains('auto') and not drivers.contains(driver)
+      continue
+    endif
+    dep = dependency('libdrm_' + driver, required: drivers.contains(driver))
+    if dep.found()
+      libwld_src += src
+      c_args += '-DWITH_DRM_@0@=1'.format(driver.to_upper())
+      requires_private += dep
+      if driver == 'intel'
+        intel_found = true
+      endif
+    endif
+  endforeach
+
+  # Generic GBM/EGL/GLES acceleration, for drivers with no libdrm_* of their
+  # own (notably the proprietary NVIDIA driver).
+  if drivers.contains('auto') or drivers.contains('gbm')
+    gbm_required = drivers.contains('gbm')
+    gbm_deps = [
+      dependency('gbm', required: gbm_required),
+      dependency('egl', required: gbm_required),
+      dependency('glesv2', required: gbm_required),
+    ]
+    gbm_found = true
+    foreach d : gbm_deps
+      gbm_found = gbm_found and d.found()
+    endforeach
+    if gbm_found
+      libwld_src += 'gbm.c'
+      c_args += '-DWITH_DRM_GBM=1'
+      requires_private += gbm_deps
+    endif
+  endif
+endif
+
+if wayland.found() and drm.found()
+  libwld_src += 'wayland-drm.c'
+  c_args += '-DWITH_WAYLAND_DRM=1'
+
+  protocols = import('wayland').scan_xml(
+    files('protocol/wayland-drm.xml'),
+    public: false,
+    client: true,
+  )
+  libwld_src += [ protocols[0], protocols[1] ]
+endif
+
+install_headers([
+  'wld.h', 'pixman.h',
+  drm.found() ? 'drm.h' : [],
+  wayland.found() ? 'wayland.h' : [],
+], subdir: 'wld')
+
+libwld_lib = library(
+	'wld',
+	libwld_src,
+	dependencies: requires + requires_private,
+	c_args: c_args,
+	include_directories: inc,
+	# Prevents clashing with wld pixman.h
+	implicit_include_directories: false,
+	install: true,
+)
+
+# Allows other meson projects to use libwld
+libwld = declare_dependency(
+	link_with: libwld_lib,
+	dependencies: requires + requires_private,
+)
+
+pkg.generate(
+  libwld_lib,
+  name: 'wld',
+  description: 'A primitive drawing library targeted at Wayland',
+  requires: requires,
+  requires_private: requires_private,
+)
+
+test_c_args = ['-D_POSIX_C_SOURCE=200809L']
+
+wld_test = executable('wld_test', 'test/wld_test.c',
+  link_with: libwld_lib,
+  dependencies: requires + requires_private,
+  c_args: test_c_args,
+  implicit_include_directories: false,
+  override_options: ['b_ndebug=false'],
+)
+test('wld_core', wld_test, timeout: 10)
+
+color_table_test = executable('color_table_test', 'test/color_table_test.c',
+  dependencies: requires + requires_private,
+  c_args: test_c_args + ['-fvisibility=hidden'],
+  implicit_include_directories: false,
+  override_options: ['b_ndebug=false'],
+)
+test('color_table', color_table_test, timeout: 10)
+
+if drm.found()
+  drm_dispatch_test = executable('drm_dispatch_test', 'test/drm_dispatch_test.c',
+    dependencies: requires + requires_private,
+    c_args: test_c_args,
+    implicit_include_directories: false,
+    override_options: ['b_ndebug=false'],
+  )
+  test('drm_dispatch', drm_dispatch_test, timeout: 10)
+endif
+
+if intel_found
+  intel_batch_test = executable('intel_batch_test', 'test/intel_batch_test.c',
+    dependencies: requires + requires_private,
+    c_args: test_c_args,
+    implicit_include_directories: false,
+    override_options: ['b_ndebug=false'],
+  )
+  test('intel_batch', intel_batch_test, timeout: 10)
+endif
+
+if wayland.found()
+  wayland_test = executable('wayland_test', 'test/wayland_test.c',
+    link_with: libwld_lib,
+    dependencies: requires + requires_private,
+    c_args: test_c_args,
+    implicit_include_directories: false,
+    override_options: ['b_ndebug=false'],
+  )
+  test('wayland', wayland_test, timeout: 10)
+endif
+
+doxygen = find_program('doxygen', required: get_option('doxygen'))
+if doxygen.found()
+  run_target('doxygen', command: [doxygen])
+endif
